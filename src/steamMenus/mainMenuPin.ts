@@ -202,13 +202,13 @@ const wrapInnerRenderers = (tree: unknown, depth: number) => {
 };
 
 const wrapperFor = (original: AnyFn): AnyFn => {
-  const resolved = originalOf(original);
-  if (isClassComponent(resolved)) return original;
-  const cached = wrapperCache.get(resolved);
+  // Keep a foreign wrapper in the chain. Unwrapping it would drop that plugin's entry.
+  if (isClassComponent(original)) return original;
+  const cached = wrapperCache.get(original);
   if (cached) return cached;
 
   const wrapped: WrappedFn = function (this: unknown, ...args: any[]) {
-    const ret = resolved.apply(this, args);
+    const ret = original.apply(this, args);
     if (ret == null) return ret;
     try {
       wrapInnerRenderers(ret, 0);
@@ -221,9 +221,9 @@ const wrapperFor = (original: AnyFn): AnyFn => {
     return ret;
   };
   wrapped[WRAP_MARK] = true;
-  wrapped.original = resolved;
-  Object.defineProperty(wrapped, "name", { value: resolved.name || "DeckyFileManagerMenu" });
-  wrapperCache.set(resolved, wrapped);
+  wrapped.original = original;
+  Object.defineProperty(wrapped, "name", { value: original.name || "DeckyFileManagerMenu" });
+  wrapperCache.set(original, wrapped);
   return wrapped;
 };
 
@@ -234,30 +234,57 @@ const rememberPatch = (fiber: Fiber, original: AnyFn) => {
 const patchFiber = (fiber: Fiber | null) => {
   if (!fiber || typeof fiber.type !== "function" || isClassComponent(fiber.type)) return;
   if (isWrapped(fiber.type)) {
-    const original = originalOf(fiber.type);
-    if (original !== fiber.type && wrapperCache.get(original) !== fiber.type) {
-      fiber.type = original;
-      if (fiber.alternate) fiber.alternate.type = original;
-    } else {
-      rememberPatch(fiber, original);
-      return;
+    rememberPatch(fiber, originalOf(fiber.type));
+    if (fiber.alternate && !isWrapped(fiber.alternate.type) && typeof fiber.alternate.type === "function") {
+      fiber.alternate.type = fiber.type;
     }
+    return;
   }
-  const original = fiber.type as AnyFn;
-  const wrapped = wrapperFor(original);
+  const current = fiber.type as AnyFn;
+  const wrapped = wrapperFor(current);
   fiber.type = wrapped;
   if (fiber.alternate) fiber.alternate.type = wrapped;
-  rememberPatch(fiber, original);
+  rememberPatch(fiber, current);
 };
 
+const unwrapOurType = (type: unknown): unknown => (isWrapped(type) && type.original ? type.original : type);
+
 const refreshFiber = (fiber: Fiber | null) => {
-  for (let current = fiber, n = 0; current && n < 80; current = current.return ?? null, n++) {
+  // Function menu renderers usually have no stateNode. Update the nearest
+  // ancestor that can re-render, and stop there so the parent wrap stays put.
+  for (let current = fiber, n = 0; current && n < 12; current = current.return ?? null, n++) {
     try {
-      current.stateNode?.forceUpdate?.();
+      if (typeof current.stateNode?.forceUpdate === "function") {
+        current.stateNode.forceUpdate();
+        return;
+      }
     } catch {
-      /* ignore */
+      /* try the next ancestor */
     }
   }
+};
+
+const isInnerMenuFiber = (fiber: Fiber): boolean => {
+  const props = fiber?.memoizedProps;
+  return Boolean(
+    props &&
+      props.loggedIn !== undefined &&
+      props.menuOpen !== undefined &&
+      typeof fiber.type === "function" &&
+      !isClassComponent(fiber.type),
+  );
+};
+
+const isLegacyMenuFiber = (fiber: Fiber): boolean => {
+  const props = fiber?.memoizedProps;
+  return Boolean(
+    props &&
+      props.bLoggedIn !== undefined &&
+      props.open !== undefined &&
+      "popup" in props &&
+      typeof fiber.type === "function" &&
+      !isClassComponent(fiber.type),
+  );
 };
 
 const findMenuHost = (): Fiber | null => {
@@ -266,13 +293,11 @@ const findMenuHost = (): Fiber | null => {
   const container = findFiber(root, (fiber) => fiber?.memoizedProps?.navID === CONTAINER_NAV_ID);
   if (!container) return null;
 
-  const inner = findFiber(container, (fiber) => {
-    const props = fiber?.memoizedProps;
-    return Boolean(props && props.bLoggedIn !== undefined && props.open !== undefined && "popup" in props && typeof fiber.type === "function");
-  });
+  // Steam builds the rows in the inner loggedIn/menuOpen renderer. The parent
+  // does not receive that array, and other plugins already wrap the parent.
+  const inner = findFiber(container, isInnerMenuFiber);
   if (inner) return inner;
-  if (typeof container.return?.type === "function") return container.return;
-  return container;
+  return findFiber(container, isLegacyMenuFiber);
 };
 
 const tryPatch = () => {
@@ -291,10 +316,10 @@ const tryPatch = () => {
 };
 
 const restorePatches = () => {
-  for (const { fiber, original } of patchedFibers) {
+  for (const { fiber } of patchedFibers) {
     try {
-      if (isWrapped(fiber.type)) fiber.type = original;
-      if (fiber.alternate && isWrapped(fiber.alternate.type)) fiber.alternate.type = original;
+      fiber.type = unwrapOurType(fiber.type);
+      if (fiber.alternate) fiber.alternate.type = unwrapOurType(fiber.alternate.type);
       refreshFiber(fiber);
     } catch {
       /* fiber may already be gone */
